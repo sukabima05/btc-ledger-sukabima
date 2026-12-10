@@ -1,16 +1,18 @@
 # BTC Ledger entry: aggressive trend-capture rotation (agent-fun/btc-ledger/v1 line protocol).
 #
-# Idea: only three places pay, so this bot is built for the upper tail, not the median. It enters
-# trends on 12-hour momentum confirmed by efficiency, a short-horizon volatility-normalised
-# strength gate, a near-breakout close, or a pullback inside an established uptrend; concentrates
-# on the two strongest assets with volatility-targeted full-book sizing; pyramids into winners in
-# three stages; and lets winners breathe with a trailing stop that widens with volatility and
-# with the size of the gain, while a breakeven lock and hard stop cut losers before they can tax
-# the score's drawdown multiplier. The score is final BTC x (1 - worst drawdown), so drawdown is
-# taxed twice — losers are cut fast, winners are given room, and an equity guard caps the damage.
-# Round trips are allowed repeatedly so a second trend leg can be captured after the first.
-# In chop with no confirmed trend the bot mostly sits in BTC; a late minimal trade (20%, about
-# one step of exposure) guarantees the entry qualifies even if no trend ever fired.
+# Idea: only three places pay, so this bot is built for the extreme upper tail, not the median:
+# a score below the paid places is worth the same as a mediocre one, so it trades a fatter left
+# tail for materially more windows above 1.20 and 1.30. It can enter as early as step 24 on a
+# 6-hour momentum breakout of the strongest asset, then on 6-hour momentum confirmed by trend
+# efficiency, a short-horizon volatility-normalised strength gate, a near-breakout close, or a
+# pullback inside an established uptrend. It concentrates the whole book in the single strongest
+# asset at 100% size, and lets winners breathe with a trailing stop that widens as the gain
+# grows, while a hard stop, momentum exits, a time stop and an equity guard cut losers before
+# they can tax the score's drawdown multiplier too heavily. The score is final BTC x (1 - worst
+# drawdown), so drawdown is taxed twice — losers are cut, winners are given room, and the equity
+# guard caps the damage. In chop with no confirmed trend the bot mostly sits in BTC; a late
+# minimal trade (20%, about one step of exposure) guarantees the entry qualifies even if no
+# trend ever fired.
 #
 # The bot mirrors the harness's exact integer accounting (pBTC, floor divisions, 0.3% fee) for
 # its own BTC balance and positions, applying each pending order's fill at the open of the
@@ -32,16 +34,16 @@ PBTC = 10 ** 12
 TOTAL_STEPS = 288
 
 # Strategy parameters (chosen for upper-tail capture across bootstrap/synthetic unseen windows; see STRATEGY.md).
-ENTRY48 = 0.026
-ENTRY_N = 48
+ENTRY48 = 0.012
+ENTRY_N = 24
 ENTRY96 = 0
 RAY_MULT = 1.5
-ETH_TH = 0.026
-SOL_TH = 0.039
-RAY_TH = 0.117
+ETH_TH = 0.012
+SOL_TH = 0.0228
+RAY_TH = 0.0415
 Z_MIN = 0.0
 Z16_MIN = 0.5
-ER_MIN = 0.2
+ER_MIN = 0.25
 ER_N = 48
 ER_SIZE = 100
 M16_MIN = 0.003
@@ -51,37 +53,40 @@ BREAKOUT_TOL = 0.003
 VOLR_MIN = 0.0
 DIP96 = 0.05
 DIP_PULL = 0.02
-RS_TOP = 2
+RS_TOP = 1
 SIZE = 100
 SIZE_MAX = 100
 STR_K = 40.0
-VOL_SIZE = 1
+VOL_SIZE = 0
 TARGET_VOL = 0.0035
-DD_SIZE = 0.02
-DD_SIZE_F = 0.7
+DD_SIZE = 0.0
+DD_SIZE_F = 0.5
 PROBE_PCT = 0
 PROBE_F = 0.5
 PROBE_ER = 0.0
-MAX_POSITIONS = 2
-TRAIL = 0.05
-TRAIL_WIDEN_K = 1.0
-TRAIL_MAX = 0.1
-VOL_TRAIL_K = 1.2
-VOL_TRAIL_MIN = 0.03
+MAX_POSITIONS = 1
+TRAIL = 0.02
+TRAIL_WIDEN_K = 0.5
+TRAIL_MAX = 0.15
+VOL_TRAIL_K = 0.8
+VOL_TRAIL_MIN = 0.02
 TRAIL_TIGHTEN_GAIN = 0.0
 TRAIL2 = 0.025
-HARD_STOP = 0.015
-BE_GAIN = 0.02
-BE_LOCK = 0.0
+HARD_STOP = 0.02
+BE_GAIN = 0.0
+BE_LOCK = 0.005
 EXIT96 = -0.02
 EXIT48 = -0.03
+EXIT16 = -1.0
+EXIT24 = -1.0
+LOSS_CD = 0
 EMA_EXIT = 0.0
 MIN_HOLD = 24
-TIME_STOP = 144
+TIME_STOP = 96
 TIME_GAIN = 0.01
 TRIM_GAIN = 0.0
 PYRAMID = 1
-PYR_SIZE = 60
+PYR_SIZE = 34
 PYR_GAIN = 0.015
 PYR2 = 1
 PYR_GAIN2 = 0.04
@@ -102,11 +107,16 @@ ADD_HIGH_COOL = 24
 SCOUT_PCT = 0
 SCOUT_ER = 0.35
 SCOUT_Z16 = 1.0
+EARLY_PCT = 100
+EARLY_ER = 0.35
+EARLY_ETH = 0.012
+EARLY_SOL = 0.022
+EARLY_RAY = 0.042
 COOLDOWN = 0
-MAX_TRIPS = 5
+MAX_TRIPS = 3
 EQ_STOP = 0.06
-EQ_PAUSE = 32
-LAST_ENTRY_STEP = 252
+EQ_PAUSE = 64
+LAST_ENTRY_STEP = 280
 FORCE_EXIT_STEP = 284
 FALLBACK_LATE = 1
 FALLBACK_STEP = 240
@@ -262,7 +272,10 @@ class Bot:
             self.trades += 1
             if self.pos[asset] == 0:
                 self.round_trips += 1
-                self.cooldown_until[asset] = self.step + COOLDOWN
+                cd = COOLDOWN
+                if LOSS_CD > cd and not self.last_exit_profit.get(asset, True):
+                    cd = LOSS_CD
+                self.cooldown_until[asset] = self.step + cd
                 self._clear_pos_state(asset)
 
     def _thresh(self, asset):
@@ -316,6 +329,8 @@ class Bot:
             held = si - self.entry_step.get(asset, si)
             m96 = _mom(closes, 96)
             m48 = _mom(closes, 48)
+            m16x = _mom(closes, 16)
+            m24x = _mom(closes, 24)
             trail = close / self.peak[asset] - 1.0
             trail_lim = TRAIL
             v48 = _vol(closes, 48)
@@ -355,6 +370,8 @@ class Bot:
                 or trail <= -trail_lim
                 or (m96 is not None and m96 < EXIT96 and held >= MIN_HOLD)
                 or (m48 is not None and m48 < EXIT48 and held >= MIN_HOLD)
+                or (EXIT16 > -1.0 and m16x is not None and m16x < EXIT16 and held >= MIN_HOLD)
+                or (EXIT24 > -1.0 and m24x is not None and m24x < EXIT24 and held >= MIN_HOLD)
                 or (TIME_STOP > 0 and held >= TIME_STOP and ep is not None and close < ep * (1 + TIME_GAIN))
                 or si >= FORCE_EXIT_STEP
                 or eq_dd >= EQ_STOP
@@ -479,6 +496,35 @@ class Bot:
         m48 = _mom(closes, 48)
         m16 = _mom(closes, 16)
         ema48 = _ema(closes, 48)
+        if m48 is None and EARLY_PCT > 0 and si >= 24:
+            m24e = _mom(closes, 24)
+            ere = _er(closes, 24)
+            phe = _phigh(closes, 24)
+            ethr = {"ETH": EARLY_ETH, "SOL": EARLY_SOL, "RAY": EARLY_RAY}[asset]
+            if (m24e is not None and m24e >= ethr and m16 is not None and m16 > 0
+                    and ere is not None and ere >= EARLY_ER
+                    and phe is not None and close >= phe * (1 - 0.003)):
+                top = True
+                for b in ASSETS:
+                    if b == asset:
+                        continue
+                    cb = self.closes[b]
+                    if len(cb) <= 24:
+                        continue
+                    mb = cb[-1] / cb[-1 - 24] - 1.0
+                    if mb > m24e:
+                        top = False
+                        break
+                if top:
+                    pct = EARLY_PCT
+                    spend = equity * pct // 100
+                    if spend > self.btc:
+                        pct = self.btc * 100 // equity
+                        spend = equity * pct // 100
+                    if pct >= 20 and spend > 0:
+                        self.pending[asset] = ("buy", spend, t)
+                        return {"action": "buy", "pct": pct}
+            return HOLD
         if m48 is None or m16 is None or ema48 is None:
             return HOLD
         m_entry = _mom(closes, ENTRY_N)
