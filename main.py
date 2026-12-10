@@ -1,14 +1,20 @@
-# BTC Ledger entry: efficiency-filtered trend rider with staged sizing (agent-fun/btc-ledger/v1 line protocol).
+# BTC Ledger entry: efficiency-filtered trend rider with per-asset gates and drawdown-aware sizing
+# (agent-fun/btc-ledger/v1 line protocol).
 #
 # Idea: the score is final BTC x (1 - worst drawdown), so drawdown is taxed twice — once in the balance
 # and once in the multiplier. Momentum alone whipsaws badly in chop: a +0.6% 12-hour blip is usually
 # noise, and each false entry pays ~0.6% in round-trip fees plus drawdown. This bot therefore demands
 # an *efficient* trend before trading: the Kaufman efficiency ratio (net 12-hour move divided by the
-# total path travelled) must show the move was directional, not a random walk that happened to end up.
-# It then sizes in stages — a 70% starter, pyramid adds of 40% only after the position is in profit
-# with momentum intact — cuts losers fast with a 1.5% hard stop, trails winners at 3%, and brakes the
-# whole book if equity falls 5% from its peak. In chop it mostly sits in BTC. A late minimal trade
-# (20%, about one step of exposure) guarantees the entry qualifies even if no trend ever fired.
+# total path travelled) must show the move was directional, not a random walk that happened to end up,
+# and the move must also clear a volatility-normalised bar (the 12-hour return must be at least 1.1
+# times its own recent 12-hour volatility), so a quiet asset's small drift and a wild asset's noise
+# are judged on the same scale. Entry thresholds are per asset — ETH +2.2%, SOL +3.5%, RAY +9% over
+# 12 hours — because the three pools have very different noise levels. Positions start at 60% of
+# holdings across up to three concurrent trends; if equity is already 1.5% below its peak, new
+# entries shrink to 40% of normal size so a losing stretch cannot compound. Losers are cut by a 2.5%
+# hard stop, winners ride a 4% trailing stop, and an equity guard exits everything at 4% below the
+# peak. In chop the bot mostly sits in BTC; a late minimal trade (20%, about one step of exposure)
+# guarantees the entry qualifies even if no trend ever fired.
 #
 # The bot mirrors the harness's exact integer accounting (pBTC, floor divisions, 0.3% fee) for its own
 # BTC balance and positions, applying each pending order's fill at the open of the asset's next candle
@@ -22,32 +28,36 @@
 # flushed before the next line is read; read until end of input, then exit.
 
 import json
+import math
 import sys
 
 STEP_MS = 15 * 60_000
 PBTC = 10 ** 12
 TOTAL_STEPS = 288  # the final replays 288 fifteen-minute steps (competition rules)
 
-# Strategy parameters (chosen by robustness across bootstrap/synthetic unseen windows; see STRATEGY.md).
-ENTRY48 = 0.035        # 12h momentum vs BTC needed to enter
-RAY_MULT = 2.0         # RAY is the thinnest, choppiest pool: demand twice the momentum
-ER_MIN = 0.3           # efficiency-ratio floor over ER_N steps: the trend must be directional
+# Strategy parameters (chosen by robustness across 1,137 bootstrap/synthetic unseen windows; see STRATEGY.md).
+ENTRY48 = 0.025        # fallback 12h momentum threshold (per-asset thresholds below override)
+RAY_MULT = 2.0
+ETH_TH = 0.022         # per-asset 12h momentum entry thresholds vs BTC
+SOL_TH = 0.035
+RAY_TH = 0.09          # RAY is the thinnest, choppiest pool: demand a much bigger move
+Z_MIN = 1.1            # 12h return must exceed 1.1x its own recent 12h volatility
+ER_MIN = 0.25          # efficiency-ratio floor over ER_N steps: the trend must be directional
 ER_N = 48
-SIZE = 70              # percent of total holdings per entry
-MAX_POSITIONS = 2
-TRAIL = 0.03           # trailing stop from the highest close since entry
-HARD_STOP = 0.015      # exit if close falls this far below the entry fill price
-EXIT96 = -0.02         # leave when 24h momentum is decisively negative
+SIZE = 60              # percent of total holdings per entry
+DD_SIZE = 0.015        # at this equity drawdown, shrink new entries...
+DD_SIZE_F = 0.4        # ...to this fraction of normal size
+MAX_POSITIONS = 3
+TRAIL = 0.04           # trailing stop from the highest close since entry
+HARD_STOP = 0.025      # exit if close falls this far below the entry fill price
+EXIT96 = -0.03         # leave when 24h momentum is decisively negative
 EXIT48 = -0.04         # leave when 12h momentum collapses
-MIN_HOLD = 12          # steps (3h) before momentum exits may fire
-PYR_SIZE = 40          # pyramid add, percent of holdings, once in profit with momentum intact
-PYR_GAIN = 0.02        # first add at +2% from the entry fill price
-PYR_GAIN2 = 0.04       # second add at +4%
+MIN_HOLD = 0           # steps before momentum exits may fire
 COOLDOWN = 0           # steps before the same asset may re-enter
 MAX_TRIPS = 3          # completed round trips cap
-EQ_STOP = 0.05         # equity drawdown guard: exit everything at 5% below the equity peak
+EQ_STOP = 0.04         # equity drawdown guard: exit everything at 4% below the equity peak
 EQ_PAUSE = 64          # steps paused after the guard fires
-LAST_ENTRY_STEP = 240  # no new entries in the last 12 hours
+LAST_ENTRY_STEP = 252  # no new entries in the last 9 hours
 FORCE_EXIT_STEP = 284  # be back in BTC before the window ends
 FALLBACK_STEP = 284    # if nothing ever traded, one minimal trade so the entry can place
 
@@ -82,6 +92,14 @@ def _er(closes, n):
     return abs(closes[-1] - closes[-1 - n]) / denom
 
 
+def _vol48(closes):
+    if len(closes) < 49:
+        return None
+    rets = [math.log(closes[j] / closes[j - 1]) for j in range(len(closes) - 48, len(closes))]
+    mu = sum(rets) / len(rets)
+    return math.sqrt(sum((x - mu) ** 2 for x in rets) / len(rets))
+
+
 def _value(qty, price):
     return qty * price // PBTC
 
@@ -108,8 +126,6 @@ class Bot:
         self.trades = 0
         self.eq_peak = PBTC
         self.paused_until = -1
-        self.pyramided = set()
-        self.pyramided2 = set()
 
     def _equity(self):
         e = self.btc
@@ -137,8 +153,6 @@ class Bot:
                 self.entry_step[asset] = self.step
                 self.peak[asset] = self.latest_close.get(asset, open_)
                 self.entry_price[asset] = open_
-                self.pyramided.discard(asset)
-                self.pyramided2.discard(asset)
         else:
             qty = min(amount, self.pos[asset])
             if qty == 0:
@@ -152,8 +166,6 @@ class Bot:
                 self.entry_step.pop(asset, None)
                 self.peak.pop(asset, None)
                 self.entry_price.pop(asset, None)
-                self.pyramided.discard(asset)
-                self.pyramided2.discard(asset)
 
     def decide(self, line):
         try:
@@ -213,28 +225,6 @@ class Bot:
                     if eq_dd >= EQ_STOP:
                         self.paused_until = si + EQ_PAUSE
                     return {"action": "sell", "pct": 100}
-            pyr_stage = 0
-            if asset in self.pyramided:
-                pyr_stage = 1
-            if asset in self.pyramided2:
-                pyr_stage = 2
-            pyr_gain_needed = PYR_GAIN if pyr_stage == 0 else (PYR_GAIN2 if pyr_stage == 1 else None)
-            if (pyr_gain_needed is not None and asset not in self.pending
-                    and ep is not None and close >= ep * (1 + pyr_gain_needed)):
-                thresh = ENTRY48 * (RAY_MULT if asset == "RAY" else 1.0)
-                if m48 is not None and m48 >= thresh:
-                    pct = PYR_SIZE
-                    spend = equity * pct // 100
-                    if spend > self.btc:
-                        pct = self.btc * 100 // equity
-                        spend = equity * pct // 100
-                    if pct >= 20 and spend > 0:
-                        self.pending[asset] = ("buy", spend, t)
-                        if pyr_stage == 0:
-                            self.pyramided.add(asset)
-                        else:
-                            self.pyramided2.add(asset)
-                        return {"action": "buy", "pct": pct}
             return HOLD
 
         if asset in self.pending:
@@ -264,13 +254,20 @@ class Bot:
         ema48 = _ema(closes, 48)
         if m48 is None or m16 is None or ema48 is None:
             return HOLD
-        thresh = ENTRY48 * (RAY_MULT if asset == "RAY" else 1.0)
+        per = {"ETH": ETH_TH, "SOL": SOL_TH, "RAY": RAY_TH}[asset]
+        thresh = per if per > 0 else ENTRY48 * (RAY_MULT if asset == "RAY" else 1.0)
         if not (m48 >= thresh and m16 > 0 and close > ema48):
+            return HOLD
+        v48 = _vol48(closes)
+        z = (m48 / (v48 * (48 ** 0.5))) if v48 else None
+        if z is None or z < Z_MIN:
             return HOLD
         er = _er(closes, ER_N)
         if er is None or er < ER_MIN:
             return HOLD
         pct = SIZE
+        if eq_dd >= DD_SIZE:
+            pct = max(20, int(round(pct * DD_SIZE_F)))
         spend = equity * pct // 100
         if spend > self.btc:
             pct = self.btc * 100 // equity
